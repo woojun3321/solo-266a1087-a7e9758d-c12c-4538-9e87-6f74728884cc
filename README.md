@@ -43,6 +43,8 @@ pytest                 # 运行测试
 |---|---|---|
 | `POST` | `/v1/init` | 首次提交：区域 + 宗地 + 井 → 版本 1（仅允许一次） |
 | `PUT` | `/v1/parcels` | 携带 `base_revision` 整批替换指定宗地，成功后发布新版本 |
+| `POST` | `/v1/boundaries` | 登记一条外业核定界线（唯一编号 + 整数端点 + 两侧宗地号） |
+| `GET` | `/v1/boundaries/pending` | 待修清单：当前修订号 + 每条界线尚未与两侧共边吻合的线段 |
 | `GET` | `/v1/current` | 当前完整版本：区域 + 边界 + 井归属（同一读事务取出） |
 | `GET` | `/v1/parcels` | 当前宗地边界（响应带 `revision`） |
 | `GET` | `/v1/wells` | 当前井归属（响应带 `revision`，可与边界响应对号验证同版） |
@@ -114,6 +116,90 @@ curl -X PUT http://localhost:8000/v1/parcels -H 'Content-Type: application/json'
 `base_revision` 与当前版本不一致（含提交期间被他人抢先发布）时返回 409，
 响应携带当前修订号，客户端重新读取后可基于新版重试。
 
+## 外业核定界线与待修清单
+
+外业核定的宗地界线可以先登记，地图随后分批修正。登记不触发宗地拓扑核查，
+因此可以在常规核查进行期间完成；改图发布时仍须通过原有拓扑核查。
+
+### 登记一条界线
+
+每次登记一条有唯一编号的直线段，两端用与宗地一致的平面**整数**坐标，
+并指明两侧的现有宗地编号（必须不同且都存在于当前版本）：
+
+```bash
+curl -X POST http://localhost:8000/v1/boundaries -H 'Content-Type: application/json' -d '{
+  "id": "FB-001",
+  "start": [60, 0], "end": [60, 100],
+  "left_parcel_id": "P1", "right_parcel_id": "P2"
+}'
+# => 201 {"boundary": {...}, "revision": 1}
+```
+
+- 编号重复返回 409 `duplicate_boundary_id`；坐标非整数、零长度线段、两侧宗地
+  相同或不存在返回 422 `invalid_boundary`（`reasons[]` 给出明细）。
+- 登记只是记录"外业认定的界线"，不要求当前边界已经吻合；**失败时本次操作
+  不生效**（界线与待修清单在同一事务中写入）。
+
+### 查询待修清单
+
+```bash
+curl http://localhost:8000/v1/boundaries/pending
+```
+
+```json
+{
+  "revision": 1,
+  "registered_count": 2,
+  "pending": [
+    {
+      "boundary_id": "FB-001",
+      "revision": 1,
+      "left_parcel_id": "P1", "right_parcel_id": "P2",
+      "start": [60, 0], "end": [60, 100],
+      "segments": [
+        {"start": [60, 0], "end": [60, 100], "length": 100.0}
+      ],
+      "unmatched_length": 100.0,
+      "total_length": 100.0
+    }
+  ]
+}
+```
+
+- 清单在**登记成功**或**改图发布成功**时整表重算（物化在 `boundary_backlog`），
+  查询直接读取，不再做几何计算；响应中的 `revision` 即当时的当前修订号。
+- 每条界线只列出**尚未与两侧宗地共边吻合**的连续线段（部分吻合时只列剩余段）；
+  已完全吻合的界线不出现在 `pending` 中。
+
+### 改图时不得丢掉已吻合线段
+
+发布新边界时，除原有拓扑核查外还检查全部已登记界线：**即使新版吻合总长
+增加，只要丢掉了旧版任一条界线的任一吻合线段（整条或其中一段），整批拒绝**，
+原版与待修清单保持不变。
+
+```json
+{
+  "detail": {
+    "error": "boundary_regression",
+    "message": "新边界丢失了已登记核定界线原有的吻合线段，整批拒绝，当前版本保持不变",
+    "base_revision": 1,
+    "current_revision": 1,
+    "lost_boundaries": [
+      {
+        "boundary_id": "FB-001",
+        "left_parcel_id": "P1",
+        "right_parcel_id": "P2",
+        "lost_length": 10.0,
+        "lost_segments": [{"start": [50, 40], "end": [50, 50], "length": 10.0}]
+      }
+    ]
+  }
+}
+```
+
+登记与改图可以并发：登记走独立写事务即时生效；发布在 `BEGIN IMMEDIATE`
+事务内**重新读取**已登记界线后判定，因此拓扑核查期间完成的登记同样算数。
+
 ## 并发与原子性设计
 
 - **同版并发修订只成功一份**：几何核查与井归属重算在写事务外基于快照完成；
@@ -126,14 +212,16 @@ curl -X PUT http://localhost:8000/v1/parcels -H 'Content-Type: application/json'
 - **同版一致性**：`/v1/current` 在单个读事务（WAL 快照）中取出边界与井归属；
   单独调用 `/v1/parcels` 与 `/v1/wells` 时比较两个响应的 `revision`
   即可确认是否同版。
+- **核定界线**：登记与待修清单在同一写事务内提交，任一步失败整体回滚；
+  改图发布时版本行、待修清单、版本指针同一事务提交，拒绝/崩溃都不留半份清单。
 
 ## 项目结构
 
 ```
 app/
-  main.py      # FastAPI 入口与端点
-  geo.py       # 几何校验、覆盖核查、井归属计算（Shapely）
-  db.py        # SQLite 连接、建表、启动清理
+  main.py      # FastAPI 入口与端点（含核定界线登记、待修清单、吻合不倒退核查）
+  geo.py       # 几何校验、覆盖核查、井归属、界线吻合/丢失线段计算（Shapely）
+  db.py        # SQLite 连接、建表、待修清单读写、启动清理
   schemas.py   # 请求模型（Pydantic）
 tests/test_api.py
 Dockerfile / docker-compose.yml

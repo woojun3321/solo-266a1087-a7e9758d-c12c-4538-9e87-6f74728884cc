@@ -16,11 +16,12 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from shapely.geometry import Point, Polygon, shape
+from shapely.geometry import LineString, Point, Polygon, shape
 from shapely.ops import unary_union
 from shapely.validation import explain_validity
 
 AREA_TOL = 1e-6
+LENGTH_TOL = 1e-6
 
 
 # ---------------------------------------------------------------- 基础检查
@@ -181,6 +182,123 @@ def validate_tiling(parcels: dict[str, Polygon], region: Polygon) -> TilingRepor
         overlap_parcel_ids=overlap_ids,
         reasons=reasons,
     )
+
+
+# ---------------------------------------------------------------- 核定界线
+
+@dataclass
+class BoundaryReport:
+    """登记阶段的解析结果：线段本身合法，且两端宗地都存在。"""
+    ok: bool
+    line: Optional[LineString] = None
+    reasons: list[dict] = field(default_factory=list)
+
+
+def parse_boundary_segment(start: Any, end: Any, *, boundary_id: str,
+                           label: str = "geometry") -> BoundaryReport:
+    """解析外业核定界线：两端整数坐标、线段非零长度的直线段。"""
+    reasons: list[dict] = []
+    for name, pos in (("起点", start), ("终点", end)):
+        problem = _check_position(pos, require_integer=True)
+        if problem:
+            reasons.append(_err("invalid_boundary", f"{label}：{name}{problem}",
+                                boundary_id=boundary_id))
+    if reasons:
+        return BoundaryReport(ok=False, reasons=reasons)
+    line = LineString([(float(start[0]), float(start[1])),
+                       (float(end[0]), float(end[1]))])
+    if line.length <= LENGTH_TOL:
+        reasons.append(_err("invalid_boundary",
+                            f"{label}：起点与终点重合，无法构成界线",
+                            boundary_id=boundary_id))
+        return BoundaryReport(ok=False, reasons=reasons)
+    return BoundaryReport(ok=True, line=line)
+
+
+def shared_segment(parcels: dict[str, Polygon], a: str, b: str) -> Optional[LineString]:
+    """两宗地当前边界的公共部分（共边）。不相邻时返回 None。"""
+    if a not in parcels or b not in parcels:
+        return None
+    inter = parcels[a].boundary.intersection(parcels[b].boundary)
+    if inter.is_empty or inter.length <= LENGTH_TOL:
+        return None
+    return inter
+
+
+def _line_components(geom) -> list[LineString]:
+    """拆分出几何中的线状分量（忽略点），并按起止端点排序。"""
+    if geom.is_empty:
+        return []
+    geoms = getattr(geom, "geoms", None)
+    items = list(geoms) if geoms is not None else [geom]
+    lines = [g for g in items if isinstance(g, LineString)
+             and not g.is_empty and g.length > LENGTH_TOL]
+    lines.sort(key=lambda g: (g.bounds[0], g.bounds[1], g.bounds[2], g.bounds[3]))
+    return lines
+
+
+def matched_pieces(line: LineString, parcels: dict[str, Polygon],
+                   a: str, b: str) -> list[LineString]:
+    """核定界线与宗地 a/b 当前共边重合的线段（真正共线的部分）。"""
+    shared = shared_segment(parcels, a, b)
+    if shared is None:
+        return []
+    return _line_components(line.intersection(shared))
+
+
+def _part(seg: LineString) -> dict:
+    coords = list(seg.coords)
+    return {
+        "start": _coord_out(coords[0]),
+        "end": _coord_out(coords[-1]),
+        "length": round(seg.length, 6),
+    }
+
+
+def unmatched_parts(line: LineString,
+                    parcels: dict[str, Polygon],
+                    a: str, b: str) -> list[dict]:
+    """一条核定界线中尚未与宗地 a/b 的共边吻合的部分。
+
+    先取当前 a/b 共边，再与核定线段求交：只有真正重合（共线）的部分
+    才算吻合；仅相交于一点的共边不算。剩余部分按连续线段切分返回
+    [{start, end, length}]。
+    """
+    covered = matched_pieces(line, parcels, a, b)
+    residual = line.difference(unary_union(covered)) if covered else line
+    return [_part(seg) for seg in _line_components(residual)]
+
+
+def _coord_out(xy: tuple[float, float]) -> list:
+    """输出坐标：整数值还原为 int，其余保留浮点。"""
+    return [int(v) if float(v).is_integer() else round(float(v), 9) for v in xy]
+
+
+def matched_length(line: LineString, parcels: dict[str, Polygon],
+                   a: str, b: str) -> float:
+    """核定界线中已与 a/b 共边吻合的长度。"""
+    inter = unary_union(matched_pieces(line, parcels, a, b))
+    return round(inter.length, 6) if not inter.is_empty else 0.0
+
+
+def lost_parts(line: LineString,
+               old_parcels: dict[str, Polygon],
+               new_parcels: dict[str, Polygon],
+               a: str, b: str) -> list[dict]:
+    """旧版已吻合、新版不再吻合的线段（整条或其中一段）。
+
+    逐段检查旧版的吻合线段是否仍被新版的吻合几何完全覆盖；
+    只返回确实丢失的那些部分，用来构造拒绝响应。
+    """
+    old_pieces = matched_pieces(line, old_parcels, a, b)
+    if not old_pieces:
+        return []
+    new_cover = unary_union(matched_pieces(line, new_parcels, a, b))
+    lost: list[LineString] = []
+    for piece in old_pieces:
+        residual = piece.difference(new_cover) if not new_cover.is_empty else piece
+        lost.extend(_line_components(residual))
+    return [_part(seg) for seg in _line_components(unary_union(lost))]
 
 
 # ---------------------------------------------------------------- 井归属

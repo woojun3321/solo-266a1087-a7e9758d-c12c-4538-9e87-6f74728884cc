@@ -382,3 +382,276 @@ def test_current_is_one_consistent_version(env):
     # 同一响应里边界与井归属同版
     assert {w["id"] for w in current["wells"]} == {"W-in", "W-edge", "W-out", "W-move"}
     assert {p["id"] for p in current["parcels"]} == {"P1", "P2"}
+
+
+
+# ---------------------------------------------------------------- 核定界线登记
+
+def register(client, bid, x0, y0, x1, y1, left="P1", right="P2"):
+    return client.post("/v1/boundaries", json={
+        "id": bid, "start": [x0, y0], "end": [x1, y1],
+        "left_parcel_id": left, "right_parcel_id": right,
+    })
+
+
+def pending_by_id(payload):
+    return {p["boundary_id"]: p for p in payload["pending"]}
+
+
+def test_register_fully_matched_has_no_pending(env):
+    """v1 共边 x=50 与核定界线完全吻合 → 登记成功，但待修清单里没有它。"""
+    client, _ = env
+    init_ok(client)
+    r = register(client, "B1", 50, 0, 50, 100)
+    assert r.status_code == 201, r.text
+    assert r.json()["revision"] == 1
+
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["revision"] == 1
+    assert body["registered_count"] == 1
+    assert body["pending"] == []
+
+
+def test_register_unmatched_segment_lists_unmatched_parts(env):
+    """核定界线偏离现有共边 → 待修清单返回尚未吻合的线段。"""
+    client, _ = env
+    init_ok(client)
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+
+    items = pending_by_id(client.get("/v1/boundaries/pending").json())
+    [item] = items.values()
+    assert item["boundary_id"] == "B1"
+    assert item["left_parcel_id"] == "P1" and item["right_parcel_id"] == "P2"
+    [part] = item["segments"]
+    assert part["start"] == [60, 0] and part["end"] == [60, 100]
+    assert part["length"] == pytest.approx(100.0)
+    assert item["unmatched_length"] == pytest.approx(100.0)
+
+
+def test_register_partially_matched_returns_residual_only(env):
+    """斜跨共边的界线：只有与 x=50 共线的那一点之外都未吻合。"""
+    client, _ = env
+    init_ok(client)
+    # 整条落在 x=50 上 → 全部吻合
+    assert register(client, "B-on", 50, 20, 50, 100).status_code == 201
+    # 从 (40,0) 到 (50,100)：只与 x=50 交于一点，不算吻合
+    assert register(client, "B-cross", 40, 0, 50, 100).status_code == 201
+
+    items = pending_by_id(client.get("/v1/boundaries/pending").json())
+    assert "B-on" not in items
+    [part] = items["B-cross"]["segments"]
+    assert part["start"] == [40, 0] and part["end"] == [50, 100]
+    assert items["B-cross"]["unmatched_length"] == pytest.approx(
+        (10 ** 2 + 100 ** 2) ** 0.5, rel=1e-6)
+
+
+def test_register_partial_overlap_lists_only_residual(env):
+    """共边只覆盖核定界线的一段时，清单只列剩余那一段。"""
+    client, _ = env
+    init_ok(client)
+    # 共边 x=50 只覆盖 y∈[0,100]；这里取 [50,150] 中 y∈[100,150] 未覆盖
+    assert register(client, "B1", 50, 50, 50, 150).status_code == 201
+    items = pending_by_id(client.get("/v1/boundaries/pending").json())
+    [part] = items["B1"]["segments"]
+    assert part["start"] == [50, 100] and part["end"] == [50, 150]
+    assert part["length"] == pytest.approx(50.0)
+    assert items["B1"]["unmatched_length"] == pytest.approx(50.0)
+
+
+def test_register_validation_failures_do_not_take_effect(env):
+    client, _ = env
+    init_ok(client)
+
+    r = register(client, "B1", 50.5, 0, 50.5, 100)          # 非整数坐标
+    assert r.status_code == 422
+    assert any(x["code"] == "invalid_boundary" for x in r.json()["detail"]["reasons"])
+
+    assert register(client, "B2", 50, 50, 50, 50).status_code == 422   # 零长度
+
+    r = register(client, "B3", 50, 0, 50, 100, right="P9")  # 宗地不存在
+    assert r.status_code == 422
+    assert any(x["code"] == "unknown_parcel_id" for x in r.json()["detail"]["reasons"])
+
+    # 两侧相同宗地 → 结构校验拒绝
+    assert register(client, "B4", 50, 0, 50, 100, right="P1").status_code == 422
+
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["registered_count"] == 0
+    assert body["pending"] == []
+
+
+def test_register_requires_init_and_unique_id(env):
+    client, _ = env
+    assert register(client, "B1", 50, 0, 50, 100).status_code == 404
+    init_ok(client)
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+    r = register(client, "B1", 60, 0, 60, 100)
+    assert r.status_code == 409
+    assert r.json()["detail"]["error"] == "duplicate_boundary_id"
+    assert len(client.get("/v1/boundaries/pending").json()["pending"]) == 1
+
+
+def test_register_during_topology_check_is_visible_on_publish(env, monkeypatch):
+    """登记可在改图核查期间完成：发布时以当时已登记的界线为准。"""
+    client, _ = env
+    init_ok(client)
+
+    import app.main as main_mod
+
+    original = main_mod.validate_tiling
+
+    def validate_then_register(parcels, region):
+        # 模拟"常规拓扑核查期间"另一请求完成登记
+        assert register(client, "B1", 90, 0, 90, 100).status_code == 201
+        return original(parcels, region)
+
+    monkeypatch.setattr(main_mod, "validate_tiling", validate_then_register)
+    r = client.put("/v1/parcels", json={"base_revision": 1,
+                                        "parcels": move_boundary_to(60)})
+    monkeypatch.setattr(main_mod, "validate_tiling", original)
+    assert r.status_code == 200, r.text
+    assert r.json()["revision"] == 2
+    assert r.json()["boundary_count"] == 1
+
+    # 发布后待修清单已按新版重算：B1 计划线 x=90 仍未吻合
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["revision"] == 2
+    assert body["registered_count"] == 1
+    [part] = pending_by_id(body)["B1"]["segments"]
+    assert part["start"] == [90, 0] and part["end"] == [90, 100]
+
+
+def test_publish_refreshes_pending_list(env):
+    client, _ = env
+    init_ok(client)
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+    assert len(client.get("/v1/boundaries/pending").json()["pending"]) == 1
+
+    assert client.put("/v1/parcels", json={
+        "base_revision": 1, "parcels": move_boundary_to(60)}).status_code == 200
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["revision"] == 2
+    assert body["pending"] == []
+
+
+def test_publish_rejected_when_losing_matched_segment(env):
+    """新版丢掉了原有吻合线段 → 整批拒绝，返回界线编号与丢失线段。"""
+    client, _ = env
+    init_ok(client)
+    # B1 与 x=50 全段吻合（100）；B2 与 x=50 的 y∈[0,50] 吻合（50）
+    assert register(client, "B1", 50, 0, 50, 100).status_code == 201
+    assert register(client, "B2", 50, 0, 50, 50).status_code == 201
+    assert pending_by_id(client.get("/v1/boundaries/pending").json()) == {}
+
+    r = client.put("/v1/parcels", json={"base_revision": 1,
+                                        "parcels": move_boundary_to(45)})
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail["error"] == "boundary_regression"
+    lost = {b["boundary_id"]: b for b in detail["lost_boundaries"]}
+    assert set(lost) == {"B1", "B2"}
+    assert lost["B1"]["lost_segments"] == [
+        {"start": [50, 0], "end": [50, 100], "length": 100.0}]
+    assert lost["B1"]["lost_length"] == pytest.approx(100.0)
+    assert lost["B2"]["lost_length"] == pytest.approx(50.0)
+
+    # 原版保持不变，待修清单不变
+    assert client.get("/v1/current").json()["revision"] == 1
+    assert client.get("/v1/boundaries/pending").json()["pending"] == []
+
+
+def test_publish_rejects_even_when_total_matched_grows(env):
+    """新版吻合总长增加，但丢掉 B1 原有的一段 → 仍然整批拒绝。"""
+    client, _ = env
+    init_ok(client)
+
+    # 当前共边 x=50：B1 只吻合 y∈[0,50]（50）；B2 是 y=40 的横线，当前不吻合。
+    assert register(client, "B1", 50, 0, 50, 50).status_code == 201
+    assert register(client, "B2", 50, 40, 100, 40).status_code == 201
+    items = pending_by_id(client.get("/v1/boundaries/pending").json())
+    assert set(items) == {"B2"}
+
+    # 新边界：下半区左半归 P1、右半归 P2；上半区全归 P1。
+    # 共边变为 x=50,y∈[0,40] + y=40,x∈[50,100]。
+    # B1 吻合 50 → 40（丢失 10），B2 吻合 0 → 50；总吻合 50 → 90（增加）。
+    left = {"type": "Polygon", "coordinates": [
+        [[0, 0], [50, 0], [50, 40], [100, 40], [100, 100], [0, 100], [0, 0]]]}
+    right = {"type": "Polygon", "coordinates": [
+        [[50, 0], [100, 0], [100, 40], [50, 40], [50, 0]]]}
+    r = client.put("/v1/parcels", json={"base_revision": 1, "parcels": [
+        {"id": "P1", "geometry": left}, {"id": "P2", "geometry": right}]})
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert detail["error"] == "boundary_regression"
+    lost = {b["boundary_id"]: b for b in detail["lost_boundaries"]}
+    assert set(lost) == {"B1"}
+    [part] = lost["B1"]["lost_segments"]
+    assert part == {"start": [50, 40], "end": [50, 50], "length": 10.0}
+    assert lost["B1"]["lost_length"] == pytest.approx(10.0)
+    assert client.get("/v1/current").json()["revision"] == 1
+    # 待修清单未被拒绝的提交改动
+    assert set(pending_by_id(client.get("/v1/boundaries/pending").json())) == {"B2"}
+
+
+def test_pending_list_survives_restart(env):
+    """登记与待修清单持久化：重启后仍按当前修订号可读。"""
+    client, _ = env
+    init_ok(client)
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+
+    with TestClient(app) as client2:
+        body = client2.get("/v1/boundaries/pending").json()
+        assert body["revision"] == 1
+        assert body["registered_count"] == 1
+        [item] = body["pending"]
+        assert item["boundary_id"] == "B1"
+        assert item["segments"][0]["start"] == [60, 0]
+
+
+def test_failed_publish_keeps_backlog_untouched(env, monkeypatch):
+    """改图提交中途崩溃：登记与待修清单都不受影响。"""
+    client, _ = env
+    init_ok(client)
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+
+    import app.main as main_mod
+
+    original = main_mod._insert_version
+    monkeypatch.setattr(main_mod, "_insert_version",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    r = client.put("/v1/parcels", json={"base_revision": 1,
+                                        "parcels": move_boundary_to(60)})
+    assert r.status_code == 500
+    monkeypatch.setattr(main_mod, "_insert_version", original)
+
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["revision"] == 1
+    assert body["pending"][0]["boundary_id"] == "B1"
+    assert body["pending"][0]["segments"][0]["start"] == [60, 0]
+
+
+def test_failed_registration_leaves_no_trace(env, monkeypatch):
+    """登记时保存失败（清单写入中途崩溃）：界线与清单都不留痕迹。"""
+    client, _ = env
+    init_ok(client)
+
+    import app.main as main_mod
+
+    original = main_mod.store_backlog
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated crash while saving backlog")
+
+    monkeypatch.setattr(main_mod, "store_backlog", boom)
+    r = register(client, "B1", 60, 0, 60, 100)
+    assert r.status_code == 500
+    monkeypatch.setattr(main_mod, "store_backlog", original)
+
+    body = client.get("/v1/boundaries/pending").json()
+    assert body["registered_count"] == 0
+    assert body["pending"] == []
+
+    # 同一编号之后仍可正常登记（此前失败未占用编号）
+    assert register(client, "B1", 60, 0, 60, 100).status_code == 201
+    assert [p["boundary_id"] for p in
+            client.get("/v1/boundaries/pending").json()["pending"]] == ["B1"]

@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 
@@ -56,6 +57,32 @@ CREATE TABLE IF NOT EXISTS well_attributions (
     candidates TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (revision, well_id)
 );
+
+-- 外业核定的宗地界线：按唯一编号登记的一条直线段 + 两侧宗地号。
+-- 独立于版本，登记不改变当前修订号。
+CREATE TABLE IF NOT EXISTS field_boundaries (
+    boundary_id       TEXT PRIMARY KEY,
+    start_xy          TEXT NOT NULL,
+    end_xy            TEXT NOT NULL,
+    left_parcel_id    TEXT NOT NULL,
+    right_parcel_id   TEXT NOT NULL,
+    registered_at     TEXT NOT NULL,
+    registered_revision INTEGER NOT NULL
+);
+
+-- 待修清单（物化）：登记成功或改图发布时整表重算，查询直接读这里。
+-- 只保存尚未与两侧宗地共边吻合的线段；完全吻合的界线不在此表中。
+CREATE TABLE IF NOT EXISTS boundary_backlog (
+    boundary_id      TEXT PRIMARY KEY REFERENCES field_boundaries(boundary_id),
+    revision         INTEGER NOT NULL,
+    left_parcel_id   TEXT NOT NULL,
+    right_parcel_id  TEXT NOT NULL,
+    start_xy         TEXT NOT NULL,
+    end_xy           TEXT NOT NULL,
+    segments         TEXT NOT NULL DEFAULT '[]',
+    unmatched_length REAL NOT NULL DEFAULT 0,
+    total_length     REAL NOT NULL DEFAULT 0
+);
 """
 
 
@@ -78,6 +105,56 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """轻量迁移：旧库缺失的版本描述列在这里补齐。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(versions)").fetchall()}
+    if "boundary_count" not in cols:
+        conn.execute(
+            "ALTER TABLE versions ADD COLUMN boundary_count INTEGER NOT NULL DEFAULT 0")
+
+
+# ---------------------------------------------------------------- 待修清单
+
+def store_backlog(conn: sqlite3.Connection, revision: int,
+                  backlog: list[dict]) -> None:
+    """在已开启的事务内用新清单整体替换待修清单。
+
+    backlog 覆盖全部已登记界线（完全吻合的 segments 为空列表），这样查询
+    既可给出"待修项"，也可给出每条界线的完整状态。
+    """
+    conn.execute("DELETE FROM boundary_backlog")
+    conn.executemany(
+        "INSERT INTO boundary_backlog "
+        "(boundary_id, revision, left_parcel_id, right_parcel_id, start_xy, end_xy, "
+        " segments, unmatched_length, total_length) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(b["boundary_id"], revision, b["left_parcel_id"], b["right_parcel_id"],
+          json.dumps(b["start"]), json.dumps(b["end"]),
+          json.dumps(b["segments"]), b["unmatched_length"], b["total_length"])
+         for b in backlog],
+    )
+
+
+def load_backlog(conn: sqlite3.Connection) -> list[dict]:
+    """读取待修清单（登记/发布时物化，查询不再做几何计算）。"""
+    rows = conn.execute(
+        "SELECT boundary_id, revision, left_parcel_id, right_parcel_id, "
+        "start_xy, end_xy, segments, unmatched_length, total_length "
+        "FROM boundary_backlog ORDER BY boundary_id"
+    ).fetchall()
+    return [{
+        "boundary_id": r[0],
+        "revision": r[1],
+        "left_parcel_id": r[2],
+        "right_parcel_id": r[3],
+        "start": json.loads(r[4]),
+        "end": json.loads(r[5]),
+        "segments": json.loads(r[6]),
+        "unmatched_length": r[7],
+        "total_length": r[8],
+    } for r in rows]
+
+
 def init_db() -> None:
     """建表，并防御性清理可能残留的未提交版本数据。
 
@@ -87,6 +164,7 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        _ensure_columns(conn)
         row = conn.execute("SELECT current_revision FROM meta WHERE id = 1").fetchone()
         if row is not None:
             current = row[0]
@@ -94,6 +172,7 @@ def init_db() -> None:
             try:
                 conn.execute("DELETE FROM well_attributions WHERE revision > ?", (current,))
                 conn.execute("DELETE FROM parcels WHERE revision > ?", (current,))
+                conn.execute("DELETE FROM boundary_backlog WHERE revision > ?", (current,))
                 conn.execute("DELETE FROM versions WHERE revision > ?", (current,))
                 conn.execute("COMMIT")
             except Exception:

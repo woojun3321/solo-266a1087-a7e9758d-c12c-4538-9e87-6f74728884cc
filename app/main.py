@@ -17,9 +17,10 @@ from typing import Any, Optional
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from .db import connect, init_db
-from .geo import attribute_wells, parse_point, parse_polygon, validate_tiling
-from .schemas import InitRequest, ReplaceRequest
+from .db import connect, init_db, load_backlog, store_backlog
+from .geo import (attribute_wells, lost_parts, parse_boundary_segment,
+                  parse_point, parse_polygon, unmatched_parts, validate_tiling)
+from .schemas import BoundaryIn, InitRequest, ReplaceRequest
 
 
 @asynccontextmanager
@@ -82,7 +83,8 @@ def _load_attributions(conn: sqlite3.Connection, revision: int) -> dict[str, dic
 
 def _insert_version(conn: sqlite3.Connection, revision: int,
                     parcels: dict[str, dict], attributions: dict[str, dict],
-                    region: Optional[dict], wells: Optional[dict[str, dict]]) -> None:
+                    region: Optional[dict], wells: Optional[dict[str, dict]],
+                    boundary_count: int = 0) -> None:
     """在已开启的事务内写入一个完整版本（不含 meta 指针）。"""
     if region is not None:
         conn.execute("INSERT INTO regions (id, geojson) VALUES (1, ?)",
@@ -93,10 +95,10 @@ def _insert_version(conn: sqlite3.Connection, revision: int,
             [(wid, json.dumps(g)) for wid, g in wells.items()],
         )
     conn.execute(
-        "INSERT INTO versions (revision, created_at, parcel_count, well_count) "
-        "VALUES (?, ?, ?, ?)",
+        "INSERT INTO versions (revision, created_at, parcel_count, well_count, "
+        "boundary_count) VALUES (?, ?, ?, ?, ?)",
         (revision, _now(), len(parcels),
-         len(wells) if wells is not None else len(attributions)),
+         len(wells) if wells is not None else len(attributions), boundary_count),
     )
     conn.executemany(
         "INSERT INTO parcels (revision, parcel_id, geojson) VALUES (?, ?, ?)",
@@ -148,6 +150,89 @@ def _parse_parcels(items, reasons: list[dict]) -> tuple[dict[str, Any], dict[str
             geoms[p.id] = geom
             geojson_by_id[p.id] = p.geometry
     return geoms, geojson_by_id
+
+
+def _parse_parcel_geojson(geojson_by_id: dict[str, dict]) -> dict[str, Any]:
+    """把已存的宗地 GeoJSON 解析为 shapely Polygon（已入库的数据应当有效）。"""
+    geoms: dict[str, Any] = {}
+    for pid, gj in geojson_by_id.items():
+        geom, _ = parse_polygon(gj, parcel_id=pid, label=f"宗地 {pid}")
+        if geom is not None:
+            geoms[pid] = geom
+    return geoms
+
+
+# ---------------------------------------------------------------- 核定界线
+
+def _load_boundaries(conn: sqlite3.Connection) -> dict[str, dict]:
+    """全部已登记界线：id -> 记录（含解析后的 LineString）。"""
+    rows = conn.execute(
+        "SELECT boundary_id, start_xy, end_xy, left_parcel_id, right_parcel_id, "
+        "registered_at, registered_revision FROM field_boundaries ORDER BY boundary_id"
+    ).fetchall()
+    result: dict[str, dict] = {}
+    for r in rows:
+        start, end = json.loads(r[1]), json.loads(r[2])
+        report = parse_boundary_segment(start, end, boundary_id=r[0])
+        if not report.ok:
+            continue
+        result[r[0]] = {
+            "id": r[0], "start": start, "end": end,
+            "left_parcel_id": r[3], "right_parcel_id": r[4],
+            "registered_at": r[5], "registered_revision": r[6],
+            "line": report.line,
+        }
+    return result
+
+
+# ---------------------------------------------------------------- 待修清单
+
+def _backlog_items(boundaries: dict[str, dict],
+                   parcels: dict[str, Any]) -> list[dict]:
+    """按给定宗地边界算出全部已登记界线的待修状态（含已完全吻合的项）。
+
+    segments 为空表示该界线已与两侧共边完全吻合、无需再修。
+    """
+    items: list[dict] = []
+    for bid, b in sorted(boundaries.items()):
+        segments = unmatched_parts(b["line"], parcels,
+                                   b["left_parcel_id"], b["right_parcel_id"])
+        items.append({
+            "boundary_id": bid,
+            "left_parcel_id": b["left_parcel_id"],
+            "right_parcel_id": b["right_parcel_id"],
+            "start": b["start"],
+            "end": b["end"],
+            "segments": segments,
+            "unmatched_length": round(sum(s["length"] for s in segments), 6),
+            "total_length": round(b["line"].length, 6),
+        })
+    return items
+
+
+def _lost_matches(boundaries: dict[str, dict],
+                  old_parcels: dict[str, Any],
+                  new_parcels: dict[str, Any]) -> list[dict]:
+    """找出新版丢掉了既有吻合线段的已登记界线。
+
+    只要旧版任一吻合线段（整条或其中一段）在新版不再吻合，就记为该界线
+    丢失线段；即使各处吻合长度相加后总体增加也照样算丢失。返回
+    [{boundary_id, left_parcel_id, right_parcel_id, lost_segments, lost_length}]。
+    """
+    lost: list[dict] = []
+    for bid, b in sorted(boundaries.items()):
+        parts = lost_parts(b["line"], old_parcels, new_parcels,
+                           b["left_parcel_id"], b["right_parcel_id"])
+        if not parts:
+            continue
+        lost.append({
+            "boundary_id": bid,
+            "left_parcel_id": b["left_parcel_id"],
+            "right_parcel_id": b["right_parcel_id"],
+            "lost_segments": parts,
+            "lost_length": round(sum(p["length"] for p in parts), 6),
+        })
+    return lost
 
 
 # ---------------------------------------------------------------- 首次提交
@@ -238,10 +323,7 @@ def replace_parcels(req: ReplaceRequest):
     # 2) 应用整批替换：只允许替换当前版本中存在的宗地
     reasons: list[dict] = []
     region_geom, _ = parse_polygon(region_gj, label="区域")
-    old_geoms = {}
-    for pid, gj in old_parcel_gj.items():
-        geom, _ = parse_polygon(gj, parcel_id=pid, label=f"宗地 {pid}")
-        old_geoms[pid] = geom
+    old_geoms = _parse_parcel_geojson(old_parcel_gj)
 
     new_geoms = dict(old_geoms)
     new_parcel_gj = dict(old_parcel_gj)
@@ -282,7 +364,8 @@ def replace_parcels(req: ReplaceRequest):
         well_geoms[wid] = geom
     attributions = attribute_wells(well_geoms, new_geoms)
 
-    # 5) 乐观并发提交：同版并发修订只成功一份
+    # 5) 乐观并发提交：同版并发修订只成功一份。
+    #    已登记界线在事务内重新读取 —— 拓扑核查期间新登记的界线也算数。
     new_revision = current + 1
     conn = connect()
     try:
@@ -296,8 +379,23 @@ def replace_parcels(req: ReplaceRequest):
                     "current_revision": _current_revision(conn),
                     "base_revision": req.base_revision,
                 })
+            registered = _load_boundaries(conn)
+            lost = _lost_matches(registered, old_geoms, new_geoms)
+            if lost:
+                conn.execute("ROLLBACK")
+                return _err(422, {
+                    "error": "boundary_regression",
+                    "message": "新边界丢失了已登记核定界线原有的吻合线段，"
+                               "整批拒绝，当前版本保持不变",
+                    "base_revision": req.base_revision,
+                    "current_revision": req.base_revision,
+                    "lost_boundaries": lost,
+                })
             _insert_version(conn, new_revision, new_parcel_gj, attributions,
-                            region=None, wells=None)
+                            region=None, wells=None,
+                            boundary_count=len(registered))
+            store_backlog(conn, new_revision,
+                          _backlog_items(registered, new_geoms))
             cur = conn.execute(
                 "UPDATE meta SET current_revision = ? WHERE id = 1 AND current_revision = ?",
                 (new_revision, req.base_revision),
@@ -315,7 +413,131 @@ def replace_parcels(req: ReplaceRequest):
         conn.close()
 
     return {"revision": new_revision, "parcel_count": len(new_parcel_gj),
-            "well_count": len(well_gj), "well_summary": _well_summary(attributions)}
+            "well_count": len(well_gj), "well_summary": _well_summary(attributions),
+            "boundary_count": len(registered)}
+
+
+# ---------------------------------------------------------------- 核定界线登记
+
+@app.post("/v1/boundaries", status_code=201)
+def register_boundary(req: BoundaryIn):
+    """登记一条外业核定界线（每次一条，编号唯一）。
+
+    登记只要求编号、两端整数坐标、两侧已有且不同的宗地号；不触发宗地
+    拓扑核查，因此可以在常规核查进行期间完成。登记成功后立即按当前宗地
+    边界重算待修清单；失败（含编号重复、宗地不存在）则本次操作不生效。
+    """
+    reasons: list[dict] = []
+
+    report = parse_boundary_segment(req.start, req.end, boundary_id=req.id,
+                                    label=f"界线 {req.id}")
+    reasons.extend(report.reasons)
+
+    conn = connect()
+    try:
+        current = _current_revision(conn)
+        if current is None:
+            return _err(404, {"error": "not_initialized",
+                              "message": "尚未首次提交，请先调用 POST /v1/init"})
+        parcels_gj = _load_parcels(conn, current)
+        for side, pid in (("left_parcel_id", req.left_parcel_id),
+                          ("right_parcel_id", req.right_parcel_id)):
+            if pid not in parcels_gj:
+                reasons.append({"code": "unknown_parcel_id", "parcel_id": pid,
+                                "field": side, "boundary_id": req.id,
+                                "message": f"宗地 {pid} 在当前版本中不存在"})
+        if not reasons:
+            duplicate = conn.execute(
+                "SELECT 1 FROM field_boundaries WHERE boundary_id = ?",
+                (req.id,)).fetchone()
+            if duplicate is not None:
+                return _err(409, {
+                    "error": "duplicate_boundary_id",
+                    "message": f"界线编号 {req.id} 已登记，不能重复登记",
+                    "boundary_id": req.id,
+                    "revision": current,
+                })
+    finally:
+        conn.close()
+    if reasons:
+        return _err(422, {"error": "invalid_boundary",
+                          "message": "核定界线未通过校验，本次登记不生效",
+                          "revision": current,
+                          "reasons": reasons})
+
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = _current_revision(conn)
+            if current is None:
+                conn.execute("ROLLBACK")
+                return _err(404, {"error": "not_initialized",
+                                  "message": "尚未首次提交"})
+            parcels_gj = _load_parcels(conn, current)
+            # 登记与待修清单在同一事务内：任一步失败整体回滚，本次登记不生效
+            try:
+                conn.execute(
+                    "INSERT INTO field_boundaries "
+                    "(boundary_id, start_xy, end_xy, left_parcel_id, "
+                    " right_parcel_id, registered_at, registered_revision) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (req.id, json.dumps(req.start), json.dumps(req.end),
+                     req.left_parcel_id, req.right_parcel_id, _now(), current),
+                )
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK")
+                return _err(409, {
+                    "error": "duplicate_boundary_id",
+                    "message": f"界线编号 {req.id} 已登记，不能重复登记",
+                    "boundary_id": req.id,
+                    "revision": current,
+                })
+            registered = _load_boundaries(conn)
+            geoms = _parse_parcel_geojson(parcels_gj)
+            store_backlog(conn, current, _backlog_items(registered, geoms))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    return {"boundary": {k: getattr(req, k) for k in
+                         ("id", "start", "end", "left_parcel_id", "right_parcel_id")},
+            "revision": current}
+
+
+# ---------------------------------------------------------------- 待修清单
+
+@app.get("/v1/boundaries/pending")
+def get_pending_boundaries():
+    """待修清单：当前修订号 + 每条已登记界线尚未与两侧共边吻合的线段。
+
+    直接读取登记/改图发布时物化的清单，查询不做几何计算；
+    已完全吻合的界线不出现在清单中。
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        try:
+            revision = _current_revision(conn)
+            if revision is None:
+                conn.execute("ROLLBACK")
+                return _err(404, {"error": "not_initialized",
+                                  "message": "尚未首次提交"})
+            backlog = load_backlog(conn)
+            registered_count = conn.execute(
+                "SELECT COUNT(*) FROM field_boundaries").fetchone()[0]
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+    return {"revision": revision,
+            "registered_count": registered_count,
+            "pending": [b for b in backlog if b["segments"]]}
 
 
 # ---------------------------------------------------------------- 查询
